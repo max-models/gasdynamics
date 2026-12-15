@@ -1,0 +1,38 @@
+name: Docs
+
+# The Astro + Starlight site in docs/: hand-written pages, the executed notebooks and the API
+# reference. Built on every push and pull request with the shared workflow of
+# max-models/maxpages; deployed to GitHub Pages from devel.
+
+on:
+  push:
+    branches: ["main", "devel"]
+  pull_request:
+    branches: ["main", "devel"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs:
+    uses: max-models/maxpages/.github/workflows/docs.yml@v0
+    with:
+      pre-build: uv run python docs/tools/examples.py
+      smoke-paths: |
+        getting-started/installation/index.html
+        examples/index.html
+        examples/gas-dynamics/index.html
+        example-scripts/index.html
+        example-scripts/sputter-wind-1d/index.html
+        api/gasdynamics/index.html
+        api/gasdynamics/model/index.html
+        numerics/index.html
+        examples/gas-dynamics/gas_dynamics.ipynb
+        example-scripts/sputter-wind-1d/plot-1.png

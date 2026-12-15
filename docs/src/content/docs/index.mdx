@@ -1,0 +1,43 @@
+---
+title: gasdynamics
+description: A compressible neutral-gas model with species diffusion, on patchwork meshes.
+template: splash
+hero:
+  tagline: The neutral gas of a sputtering magnetron, argon and the sputtered metal as one compressible gas, in one, two or three dimensions.
+  actions:
+    - text: Get started
+      link: /gasdynamics/getting-started/installation/
+      icon: right-arrow
+    - text: View on GitHub
+      link: https://github.com/max-models/gasdynamics
+      icon: external
+      variant: minimal
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+## What it does
+
+<CardGrid>
+	<Card title="Compressible two-species gas" icon="open-book">
+		The Euler equations for a background gas and a second species with one velocity and one temperature: HLLC fluxes, MUSCL reconstruction, species diffusion, heat conduction and thermal relaxation to walls.
+	</Card>
+	<Card title="On patchwork meshes" icon="seti:pipeline">
+		One, two or three dimensions on the patches of a patchwork hierarchy, refined or not, with compiled sweep kernels.
+	</Card>
+	<Card title="Inputs, not a plasma" icon="setting">
+		The sputter wind from a wall, a reservoir that refills the gas, and the sinks and sources a plasma model hands over are plain inputs; the gas knows nothing about the plasma.
+	</Card>
+	<Card title="A closed budget" icon="approve-check">
+		Every conserved total changes only by what the boundaries and the sources bring in, to round-off.
+	</Card>
+</CardGrid>
+
+## Start here
+
+<CardGrid>
+	<LinkCard title="Installation" href="/gasdynamics/getting-started/installation/" description="Create an environment and install the package." />
+	<LinkCard title="Quickstart" href="/gasdynamics/getting-started/quickstart/" description="The sputter wind in 1D in a few lines." />
+	<LinkCard title="Examples" href="/gasdynamics/examples/" description="Executed notebooks and complete scripts." />
+	<LinkCard title="API reference" href="/gasdynamics/api/gasdynamics/" description="Generated from the docstrings." />
+</CardGrid>
