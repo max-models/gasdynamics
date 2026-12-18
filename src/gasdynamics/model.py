@@ -113,9 +113,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import xarray as xr
 from methodcard import ConvergenceProblem, Rule, method
-from plasmacoll.constants import ATOMIC_MASS, BOLTZMANN, ELEMENTARY_CHARGE
-from plasmacoll.datasets import variable
-from plasmacoll.units import (
+from plasma_params.units import (
     convert_units,
     is_quantity,
     to_array,
@@ -123,6 +121,8 @@ from plasmacoll.units import (
     unit_field,
     unit_metadata,
 )
+from plasmacoll.constants import ATOMIC_MASS, BOLTZMANN, ELEMENTARY_CHARGE
+from plasmacoll.datasets import variable
 from scope_profiler import profile, region
 
 from gasdynamics._profiling import PROFILE_TAGS

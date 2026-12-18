@@ -28,6 +28,7 @@ dependencies = [
   "methodcard",
   "numpy",
   "patchwork-amr>=0.2.0",
+  "plasma-params",
   "plasmacoll[xarray]>=0.6.0",
   "scope-profiler>=0.9.0",
   "xarray",
@@ -107,6 +108,7 @@ report.show_missing = true
 cunumpy = { git = "https://github.com/max-models/cunumpy", branch = "devel" }
 methodcard = { git = "https://github.com/max-models/methodcard", branch = "devel" }
 patchwork-amr = { git = "https://github.com/max-models/patchwork", branch = "devel" }
+plasma-params = { git = "https://github.com/max-models/plasma-params", branch = "devel" }
 plasma-plots = { git = "https://github.com/max-models/plasma-plots", branch = "devel" }
 plasmacoll = { git = "https://github.com/max-models/plasmacoll", branch = "devel" }
 scope-profiler = { git = "https://github.com/max-models/scope-profiler", branch = "devel" }
