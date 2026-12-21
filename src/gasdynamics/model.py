@@ -939,15 +939,16 @@ class GasDynamics:
         rho = cons[0] + cons[1]
         u, v, w = cons[2] / rho, cons[3] / rho, cons[4] / rho
         p = (self.gamma - 1.0) * (cons[5] - 0.5 * rho * (u**2 + v**2 + w**2))
-        if out is None:
-            out = module.empty((6, *cons.shape[1:]), dtype=cons.dtype)
-        out[0] = cons[0]
-        out[1] = cons[1]
-        out[2] = u
-        out[3] = v
-        out[4] = w
-        out[5] = p
-        return out
+        result = (
+            module.empty((6, *cons.shape[1:]), dtype=cons.dtype) if out is None else out
+        )
+        result[0] = cons[0]
+        result[1] = cons[1]
+        result[2] = u
+        result[3] = v
+        result[4] = w
+        result[5] = p
+        return result
 
     def _number(self, rg: np.ndarray, rm: np.ndarray) -> np.ndarray:
         return rg / self.masses["gas"] + rm / self.masses["metal"]
