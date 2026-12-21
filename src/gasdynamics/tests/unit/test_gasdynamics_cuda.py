@@ -118,14 +118,12 @@ def _refined(backend: str | None) -> GasDynamics:
 def test_a_gas_run_on_the_gpu_matches_the_host():
     host, device = _gas(None), _gas("cupy")
     dt = host.stable_step()
-    assert device.stable_step() == pytest.approx(dt, rel=1e-13)
+    assert device.stable_step() == pytest.approx(dt, rel=1e-12, abs=0.0)
     for _ in range(3):
         assert host.step(dt) == device.step(dt)
     _compare(host, device)
     for name, value in host.budget.items():
-        assert device.budget[name] == pytest.approx(
-            value, abs=1e-12 * max(1.0, abs(value))
-        )
+        assert device.budget[name] == pytest.approx(value, rel=1e-12, abs=0.0)
 
 
 def test_the_buffers_are_on_the_device_and_the_fields_on_the_host():
@@ -154,7 +152,7 @@ def test_a_refined_gas_on_the_gpu_matches_the_host():
         assert device.step(dt) == dt
     _compare(host, device)
     for name, value in host.totals().items():
-        assert device.totals()[name] == pytest.approx(value, rel=1e-12, abs=1e-12)
+        assert device.totals()[name] == pytest.approx(value, rel=1e-12, abs=0.0)
 
 
 def test_an_unknown_backend_is_refused():
@@ -164,4 +162,21 @@ def test_an_unknown_backend_is_refused():
 
 def test_the_default_backend_is_the_active_one():
     model = GasDynamics.uniform(1.0, 8)
-    assert model.backend == xp.get_backend() == "numpy"
+    assert model.backend == xp.get_backend()
+
+
+def test_the_active_cupy_backend_runs_the_default_and_explicit_backends():
+    with xp.use_backend("cupy"):
+        device = _gas(None)
+        assert device.backend == "cupy"
+        patch = device.hierarchy.local_patches[0]
+        assert isinstance(patch.field(device.names["gas"]).local, np.ndarray)
+        dt = device.stable_step()
+        device.step(dt)
+        assert isinstance(device._buffers(patch)["prim"], cp.ndarray)
+        reference = _gas("numpy")
+        assert reference.backend == "numpy"
+        reference.step(dt)
+        _compare(reference, device)
+        for name, value in reference.totals().items():
+            assert device.totals()[name] == pytest.approx(value, rel=1e-12, abs=0.0)

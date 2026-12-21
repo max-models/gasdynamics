@@ -168,18 +168,6 @@ _ENERGY = 5
 Value = float | np.ndarray | Callable[..., Any]
 
 
-def _host(array: Any) -> np.ndarray:
-    """``array`` as a NumPy array, wherever it lives."""
-    if isinstance(array, np.ndarray):
-        return array
-    return np.asarray(xp.get_array_module(array).asnumpy(array))
-
-
-def _host_zeros(size: int) -> np.ndarray:
-    """A zero host array of ``size`` values (the MPI boundary)."""
-    return np.zeros(size)
-
-
 def _errstate(module: Any) -> Any:
     """Ignore divide-by-zero and invalid warnings where the module enables :func:`errstate`."""
     errstate = getattr(module, "errstate", None)
@@ -720,7 +708,7 @@ class GasDynamics:
         with xp.use_backend("numpy"):
             for name in self.names.values():
                 hierarchy.allocate_field(name, halo=HALO, split=None, conservative=True)
-        self.register = FluxRegister(hierarchy)
+            self.register = FluxRegister(hierarchy)
         self.sources: list[VolumeSource] = []
         self.sinks: dict[str, Value] = {}
         self.sink_frequencies: dict[str, Value] = {}
@@ -734,7 +722,8 @@ class GasDynamics:
         self._inputs: dict[tuple, Any] = {}
         self._operators: dict[str, tuple[tuple, Any]] = {}
         self._work: dict[tuple, dict[str, Any]] = {}
-        self._mesh()
+        with xp.use_backend("numpy"):
+            self._mesh()
         self._ready = False
 
     @classmethod
@@ -897,8 +886,13 @@ class GasDynamics:
                 )
                 for k, value in values.items()
             )
-            if np.any(rg < 0.0) or np.any(rm < 0.0) or np.any(pp <= 0.0):
-                raise ValueError("densities >= 0 and the pressure > 0")
+            if (
+                np.any(rg < 0.0)
+                or np.any(rm < 0.0)
+                or np.any(rg + rm <= 0.0)
+                or np.any(pp <= 0.0)
+            ):
+                raise ValueError("densities >= 0, their sum > 0 and the pressure > 0")
             rho = rg + rm
             conserved = (
                 rg,
@@ -911,8 +905,9 @@ class GasDynamics:
             for name, value in zip(self.names.values(), conserved, strict=True):
                 patch.field(name).local[...] = value
         self._inputs.clear()
-        for name in self.names.values():
-            hierarchy.restrict(name)
+        with xp.use_backend("numpy"):
+            for name in self.names.values():
+                hierarchy.restrict(name)
         self.time = time
         self._ready = True
 
@@ -1008,10 +1003,11 @@ class GasDynamics:
         hierarchy = self.hierarchy
         shape = hierarchy.level_shape(level)
         cons = np.full((len(QUANTITIES), *shape), np.nan)
-        for patch in hierarchy.patches_at_level(level):
-            index = tuple(slice(lo, hi) for lo, hi in patch.box)
-            for k, name in enumerate(self.names.values()):
-                cons[(k, *index)] = hierarchy.gather(patch, name)
+        with xp.use_backend("numpy"):
+            for patch in hierarchy.patches_at_level(level):
+                index = tuple(slice(lo, hi) for lo, hi in patch.box)
+                for k, name in enumerate(self.names.values()):
+                    cons[(k, *index)] = hierarchy.gather(patch, name)
         prim = self._primitive(cons)
         spacing = hierarchy.spacing(level)
         coordinates = tuple(
@@ -1043,7 +1039,10 @@ class GasDynamics:
         Per unit area normal to ``x`` in 1D, per unit length along ``z`` in 2D.
         """
         self._check_ready()
-        return {name: self.hierarchy.integral(self.names[name]) for name in QUANTITIES}
+        with xp.use_backend("numpy"):
+            return {
+                name: self.hierarchy.integral(self.names[name]) for name in QUANTITIES
+            }
 
     # -- the right-hand side ------------------------------------------------------------
 
@@ -1076,8 +1075,9 @@ class GasDynamics:
                         moved[:h] = moved[-2 * h : -h]
                         moved[-h:] = moved[h : 2 * h]
         else:
-            for name in self.names.values():
-                hierarchy.exchange_halos(name)
+            with xp.use_backend("numpy"):
+                for name in self.names.values():
+                    hierarchy.exchange_halos(name)
         for patch in hierarchy.local_patches:
             shape = hierarchy.level_shape(patch.level)
             arrays = [
@@ -1383,14 +1383,15 @@ class GasDynamics:
         if refined:  # record the coarse–fine fluxes for the reflux
             for patch in hierarchy.local_patches:
                 fluxes = results[id(patch)][0]
-                host_fluxes[id(patch)] = [_host(f) for f in fluxes]
-            for k, name in enumerate(self.names.values()):
-                self.register.update(
-                    name,
-                    lambda patch, k=k: tuple(f[k] for f in host_fluxes[id(patch)]),
-                    dt,
-                    scale=scale,
-                )
+                host_fluxes[id(patch)] = [xp.to_numpy(f) for f in fluxes]
+            with xp.use_backend("numpy"):
+                for k, name in enumerate(self.names.values()):
+                    self.register.update(
+                        name,
+                        lambda patch, k=k: tuple(f[k] for f in host_fluxes[id(patch)]),
+                        dt,
+                        scale=scale,
+                    )
         for patch in hierarchy.local_patches:
             fluxes, volume = results[id(patch)]
             if refined and volume is None:
@@ -1407,10 +1408,10 @@ class GasDynamics:
                 spacing = hierarchy.spacing(patch.level)
                 for axis, flux in enumerate(fluxes):
                     change -= dt / spacing[axis] * module.diff(flux, axis=1 + axis)
-            host = _host(change)
+            host = xp.to_numpy(change)
             for k, name in enumerate(self.names.values()):
                 patch.field(name).local[...] += host[k]
-        return _host_zeros(len(QUANTITIES)) if income is None else _host(income)
+        return np.zeros(len(QUANTITIES)) if income is None else xp.to_numpy(income)
 
     def _source_limit(self, patch: Patch, cons: np.ndarray) -> np.ndarray:
         """The source-limited step on the backend (a scalar, read once by the caller)."""
@@ -1754,10 +1755,12 @@ class GasDynamics:
         combine(0.75)
         income += self._stage(dt, 2.0 * dt / 3.0) * (2.0 / 3.0)
         combine(1.0 / 3.0)
-        for name in self.names.values():
-            self.register.reflux(name)
+        with xp.use_backend("numpy"):
+            for name in self.names.values():
+                self.register.reflux(name)
         self._accumulate(dt * self._sum(income))
-        self._accumulate(self._diffuse(dt))
+        with xp.use_backend("numpy"):
+            self._accumulate(self._diffuse(dt))
         self.time += dt
         self.steps += 1
         return dt
@@ -1846,9 +1849,10 @@ class GasDynamics:
         self._check_ready()
         from patchwork import FluxRegister
 
-        self.hierarchy = self.hierarchy.regrid(tags, **options)
-        self.register = FluxRegister(self.hierarchy)
-        self._inputs.clear()
-        self._operators = {}
-        self._work = {}
-        self._mesh()
+        with xp.use_backend("numpy"):
+            self.hierarchy = self.hierarchy.regrid(tags, **options)
+            self.register = FluxRegister(self.hierarchy)
+            self._inputs.clear()
+            self._operators = {}
+            self._work = {}
+            self._mesh()
