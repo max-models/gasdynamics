@@ -8,13 +8,10 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from cunumpy.kernel_testing import requires_cupy
 
-try:
-    import cupy as _cupy
-except Exception as exc:  # pragma: no cover - depends on the environment
-    pytest.skip(f"needs CuPy and a CUDA GPU: {exc}", allow_module_level=True)
-if not hasattr(_cupy.cuda, "is_available") or not _cupy.cuda.is_available():
-    pytest.skip("needs a real CuPy and CUDA GPU", allow_module_level=True)
+pytestmark = requires_cupy
+
 import cupy as cp  # noqa: E402
 
 from gasdynamics.kernels.gas_sweep import kernel as gas_sweep  # noqa: E402
