@@ -37,3 +37,29 @@ def test_gas_sweep_matches_the_host(limiter):
     device = cp.full((6, 9, 7), np.nan)
     gas_sweep(*[cp.asarray(q)], limiter, GAMMA, device)
     np.testing.assert_allclose(cp.asnumpy(device), host, rtol=1e-12, atol=1e-11)
+
+
+@pytest.mark.parametrize("limiter", range(4))
+def test_gas_sweep_with_zero_metal_matches_the_host(limiter):
+    q = _lines()
+    q[1] = 0.0
+    host = np.full((6, 9, 7), np.nan)
+    gas_sweep(q, limiter, GAMMA, host)
+    device = cp.full((6, 9, 7), np.nan)
+    gas_sweep(*[cp.asarray(q)], limiter, GAMMA, device)
+    np.testing.assert_allclose(cp.asnumpy(device), host, rtol=1e-12, atol=1e-11)
+
+
+@pytest.mark.parametrize("limiter", range(4))
+def test_gas_sweep_with_a_one_cell_line_matches_the_host(limiter):
+    rng = np.random.default_rng(4)
+    q = rng.normal(size=(6, 5, 7))
+    q[0] = rng.uniform(0.5, 2.0, (5, 7))
+    q[1] = rng.uniform(0.0, 0.3, (5, 7))
+    q[5] = rng.uniform(0.5, 1.0, (5, 7))
+    q[2, 2, 3] += 20.0
+    host = np.full((6, 2, 7), np.nan)
+    gas_sweep(q, limiter, GAMMA, host)
+    device = cp.full((6, 2, 7), np.nan)
+    gas_sweep(*[cp.asarray(q)], limiter, GAMMA, device)
+    np.testing.assert_allclose(cp.asnumpy(device), host, rtol=1e-12, atol=1e-11)
