@@ -9,7 +9,12 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-pytest.importorskip("cupy")
+try:
+    import cupy as _cupy
+except Exception as exc:  # pragma: no cover - depends on the environment
+    pytest.skip(f"needs CuPy and a CUDA GPU: {exc}", allow_module_level=True)
+if not hasattr(_cupy.cuda, "is_available") or not _cupy.cuda.is_available():
+    pytest.skip("needs a real CuPy and CUDA GPU", allow_module_level=True)
 import cupy as cp  # noqa: E402
 
 from gasdynamics.kernels.gas_sweep import kernel as gas_sweep  # noqa: E402
@@ -35,5 +40,31 @@ def test_gas_sweep_matches_the_host(limiter):
     host = np.full((6, 9, 7), np.nan)
     gas_sweep(q, limiter, GAMMA, host)
     device = cp.full((6, 9, 7), np.nan)
+    gas_sweep(*[cp.asarray(q)], limiter, GAMMA, device)
+    np.testing.assert_allclose(cp.asnumpy(device), host, rtol=1e-12, atol=1e-11)
+
+
+@pytest.mark.parametrize("limiter", range(4))
+def test_gas_sweep_with_zero_metal_matches_the_host(limiter):
+    q = _lines()
+    q[1] = 0.0
+    host = np.full((6, 9, 7), np.nan)
+    gas_sweep(q, limiter, GAMMA, host)
+    device = cp.full((6, 9, 7), np.nan)
+    gas_sweep(*[cp.asarray(q)], limiter, GAMMA, device)
+    np.testing.assert_allclose(cp.asnumpy(device), host, rtol=1e-12, atol=1e-11)
+
+
+@pytest.mark.parametrize("limiter", range(4))
+def test_gas_sweep_with_a_one_cell_line_matches_the_host(limiter):
+    rng = np.random.default_rng(4)
+    q = rng.normal(size=(6, 5, 7))
+    q[0] = rng.uniform(0.5, 2.0, (5, 7))
+    q[1] = rng.uniform(0.0, 0.3, (5, 7))
+    q[5] = rng.uniform(0.5, 1.0, (5, 7))
+    q[2, 2, 3] += 20.0
+    host = np.full((6, 2, 7), np.nan)
+    gas_sweep(q, limiter, GAMMA, host)
+    device = cp.full((6, 2, 7), np.nan)
     gas_sweep(*[cp.asarray(q)], limiter, GAMMA, device)
     np.testing.assert_allclose(cp.asnumpy(device), host, rtol=1e-12, atol=1e-11)

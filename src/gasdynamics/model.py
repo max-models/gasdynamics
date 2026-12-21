@@ -97,6 +97,13 @@ energy), the diffusion coefficient from `binary_diffusion` with measured collisi
 diameters or a collision integral, the accommodation of argon on a metal surface from
 molecular-beam data.
 
+**On the GPU.** ``GasDynamics(..., backend="cupy")`` puts the per-patch work buffers and
+the ``gas_sweep`` kernel on the device (cunumpy's dispatch) while the hierarchy's fields
+stay NumPy, since patchwork exchanges their halos, refluxes and restricts them in NumPy:
+each patch is copied in and its conserved change out per stage. The implicit diffusion
+and heat conduction stay on the host (`patchwork.CellOperator`, PETSc), as do the MPI
+reductions and the input evaluation.
+
 **Not yet.** Graded axes, r–z, domains that do not fill their rectangle, subcycling of
 the finer levels and splitting a patch's fields between ranks.
 
@@ -105,11 +112,14 @@ Units: SI throughout (kg, m, s, Pa, K); the mean energy of the sputtered atoms i
 
 from __future__ import annotations
 
+import math
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+import cunumpy as xp
 import numpy as np
 import xarray as xr
 from methodcard import ConvergenceProblem, Rule, method
@@ -156,6 +166,12 @@ _ROW = {"gas": 0, "metal": 1}
 _ENERGY = 5
 
 Value = float | np.ndarray | Callable[..., Any]
+
+
+def _errstate(module: Any) -> Any:
+    """Ignore divide-by-zero and invalid warnings where the module enables :func:`errstate`."""
+    errstate = getattr(module, "errstate", None)
+    return errstate(divide="ignore", invalid="ignore") if errstate else nullcontext()
 
 
 def _diffusion_rules() -> dict:
@@ -575,6 +591,11 @@ class GasDynamics:
             source or a sink may add or remove in one step.
         prefix: The prefix of the names of the fields the model allocates on the
             hierarchy (``prefix + "gas"``, ...).
+        backend: The backend of the work buffers and the kernels, ``"numpy"`` or
+            ``"cupy"``; by default the active ``cunumpy`` backend. The fields
+            themselves stay on the host: patchwork exchanges their halos,
+            refluxes and restricts them in NumPy, so a GPU run keeps the
+            hierarchy in NumPy and moves the per-patch work to the device.
 
     The masses, and a diffusion coefficient or conductivity that is a number, take
     astropy Quantities or strings such as ``"47.867 u"`` or ``"1 cm2/s"`` too.
@@ -624,6 +645,7 @@ class GasDynamics:
         cfl: float = 0.4,
         source_cfl: float = 0.2,
         prefix: str = "gas_",
+        backend: str | None = None,
     ) -> None:
         """Allocate the fields on ``hierarchy``; the gas is empty until `set_state`."""
         from patchwork import FluxRegister
@@ -659,6 +681,9 @@ class GasDynamics:
         self.limiter = limiter
         self.cfl = cfl
         self.source_cfl = source_cfl
+        self.backend = xp.get_backend() if backend is None else backend
+        if self.backend not in ("numpy", "cupy"):
+            raise ValueError(f"backend is 'numpy' or 'cupy', got {backend!r}")
         #: The faces of the domain that take a boundary: ``(axis, side)`` by name.
         self.faces = {
             face: where
@@ -677,9 +702,13 @@ class GasDynamics:
             )
         self.boundaries.update(boundaries or {})
         self.names = {name: prefix + name for name in QUANTITIES}
-        for name in self.names.values():
-            hierarchy.allocate_field(name, halo=HALO, split=None, conservative=True)
-        self.register = FluxRegister(hierarchy)
+        # the hierarchy's fields are NumPy: patchwork exchanges halos, refluxes and
+        # restricts on the host, while the work buffers and kernels run on the
+        # active backend (cunumpy's xp)
+        with xp.use_backend("numpy"):
+            for name in self.names.values():
+                hierarchy.allocate_field(name, halo=HALO, split=None, conservative=True)
+            self.register = FluxRegister(hierarchy)
         self.sources: list[VolumeSource] = []
         self.sinks: dict[str, Value] = {}
         self.sink_frequencies: dict[str, Value] = {}
@@ -692,7 +721,9 @@ class GasDynamics:
         self.budget = dict.fromkeys(QUANTITIES, 0.0)
         self._inputs: dict[tuple, Any] = {}
         self._operators: dict[str, tuple[tuple, Any]] = {}
-        self._mesh()
+        self._work: dict[tuple, dict[str, Any]] = {}
+        with xp.use_backend("numpy"):
+            self._mesh()
         self._ready = False
 
     @classmethod
@@ -855,8 +886,13 @@ class GasDynamics:
                 )
                 for k, value in values.items()
             )
-            if np.any(rg < 0.0) or np.any(rm < 0.0) or np.any(pp <= 0.0):
-                raise ValueError("densities >= 0 and the pressure > 0")
+            if (
+                np.any(rg < 0.0)
+                or np.any(rm < 0.0)
+                or np.any(rg + rm <= 0.0)
+                or np.any(pp <= 0.0)
+            ):
+                raise ValueError("densities >= 0, their sum > 0 and the pressure > 0")
             rho = rg + rm
             conserved = (
                 rg,
@@ -869,8 +905,9 @@ class GasDynamics:
             for name, value in zip(self.names.values(), conserved, strict=True):
                 patch.field(name).local[...] = value
         self._inputs.clear()
-        for name in self.names.values():
-            hierarchy.restrict(name)
+        with xp.use_backend("numpy"):
+            for name in self.names.values():
+                hierarchy.restrict(name)
         self.time = time
         self._ready = True
 
@@ -891,12 +928,22 @@ class GasDynamics:
             (1.0 - metal_fraction) * rho, metal_fraction * rho, pressure=pressure
         )
 
-    def _primitive(self, cons: np.ndarray) -> np.ndarray:
+    def _primitive(self, cons: np.ndarray, out: np.ndarray | None = None) -> np.ndarray:
         """``(gas, metal, u, v, w, p)`` of the conserved rows."""
+        module = xp.get_array_module(cons)
         rho = cons[0] + cons[1]
         u, v, w = cons[2] / rho, cons[3] / rho, cons[4] / rho
         p = (self.gamma - 1.0) * (cons[5] - 0.5 * rho * (u**2 + v**2 + w**2))
-        return np.array([cons[0], cons[1], u, v, w, p])
+        result = (
+            module.empty((6, *cons.shape[1:]), dtype=cons.dtype) if out is None else out
+        )
+        result[0] = cons[0]
+        result[1] = cons[1]
+        result[2] = u
+        result[3] = v
+        result[4] = w
+        result[5] = p
+        return result
 
     def _number(self, rg: np.ndarray, rm: np.ndarray) -> np.ndarray:
         return rg / self.masses["gas"] + rm / self.masses["metal"]
@@ -905,14 +952,47 @@ class GasDynamics:
         if not self._ready:
             raise RuntimeError("set the state first (set_state or set_uniform)")
 
+    def _buffers(self, patch: Patch) -> dict[str, Any]:
+        """The work arrays of a patch, kept from step to step (cleared by `regrid`)."""
+        key = (patch.level, tuple(patch.box))
+        work = self._work.get(key)
+        if work is None:
+            cells = tuple(n + 2 * HALO for n in patch.shape)
+            with xp.use_backend(self.backend):
+                fluxes, normals, qs = [], [], []
+                for axis in range(self.ndim):
+                    shape = list(patch.shape)
+                    shape[axis] += 1
+                    lines = math.prod(n for i, n in enumerate(patch.shape) if i != axis)
+                    fluxes.append(xp.empty((len(QUANTITIES), *shape)))
+                    normals.append(
+                        xp.empty((len(QUANTITIES), patch.shape[axis] + 1, lines))
+                    )
+                    qs.append(xp.empty((len(QUANTITIES), cells[axis], lines)))
+                work = {
+                    "cons": xp.empty((len(QUANTITIES), *cells)),
+                    "state": xp.empty((len(QUANTITIES), *patch.shape)),
+                    "prim": xp.empty((len(QUANTITIES), *cells)),
+                    "prim_state": xp.empty((len(QUANTITIES), *patch.shape)),
+                    "fluxes": fluxes,
+                    "normals": normals,
+                    "qs": qs,
+                    "change": xp.empty((len(QUANTITIES), *patch.shape)),
+                    "volume": xp.empty((len(QUANTITIES), *patch.shape)),
+                }
+            self._work[key] = work
+        return work
+
     def _conserved(self, patch: Patch, halos: bool = False) -> np.ndarray:
-        """The conserved rows of a patch, with or without the halos (a copy)."""
-        return np.array(
-            [
-                patch.field(name).local_with_halos if halos else patch.field(name).local
-                for name in self.names.values()
-            ]
-        )
+        """The conserved rows of a patch on the backend, with or without the halos."""
+        work = self._buffers(patch)
+        out = work["cons"] if halos else work["state"]
+        module = xp.get_array_module(out)
+        for k, name in enumerate(self.names.values()):
+            field = patch.field(name)
+            source = field.local_with_halos if halos else field.local
+            out[k] = module.asarray(source)
+        return out
 
     def state(self, level: int = 0) -> GasState:
         """The gas on ``level`` as a `GasState` (collective).
@@ -923,10 +1003,11 @@ class GasDynamics:
         hierarchy = self.hierarchy
         shape = hierarchy.level_shape(level)
         cons = np.full((len(QUANTITIES), *shape), np.nan)
-        for patch in hierarchy.patches_at_level(level):
-            index = tuple(slice(lo, hi) for lo, hi in patch.box)
-            for k, name in enumerate(self.names.values()):
-                cons[(k, *index)] = hierarchy.gather(patch, name)
+        with xp.use_backend("numpy"):
+            for patch in hierarchy.patches_at_level(level):
+                index = tuple(slice(lo, hi) for lo, hi in patch.box)
+                for k, name in enumerate(self.names.values()):
+                    cons[(k, *index)] = hierarchy.gather(patch, name)
         prim = self._primitive(cons)
         spacing = hierarchy.spacing(level)
         coordinates = tuple(
@@ -958,7 +1039,10 @@ class GasDynamics:
         Per unit area normal to ``x`` in 1D, per unit length along ``z`` in 2D.
         """
         self._check_ready()
-        return {name: self.hierarchy.integral(self.names[name]) for name in QUANTITIES}
+        with xp.use_backend("numpy"):
+            return {
+                name: self.hierarchy.integral(self.names[name]) for name in QUANTITIES
+            }
 
     # -- the right-hand side ------------------------------------------------------------
 
@@ -975,7 +1059,8 @@ class GasDynamics:
         """Halos from the hierarchy, then the boundaries at the faces of the domain.
 
         Axis by axis over the whole haloed extent of the others, so the corners are
-        filled too.
+        filled too. Host boundary: the hierarchy's fields and patchwork's halo
+        exchange are NumPy.
         """
         hierarchy = self.hierarchy
         h = HALO
@@ -990,8 +1075,9 @@ class GasDynamics:
                         moved[:h] = moved[-2 * h : -h]
                         moved[-h:] = moved[h : 2 * h]
         else:
-            for name in self.names.values():
-                hierarchy.exchange_halos(name)
+            with xp.use_backend("numpy"):
+                for name in self.names.values():
+                    hierarchy.exchange_halos(name)
         for patch in hierarchy.local_patches:
             shape = hierarchy.level_shape(patch.level)
             arrays = [
@@ -1054,7 +1140,7 @@ class GasDynamics:
             ),
         ):
             rate = self._face_input(patch, (face, species), flux, axis, side)
-            if not np.any(rate):
+            if not rate.any():
                 continue
             if temperature is None:
                 raise ValueError("a wall that returns gas needs a temperature")
@@ -1069,29 +1155,31 @@ class GasDynamics:
         ``cell`` are the primitive rows of the cells next to the face; the result is in
         the convention of a flux along the axis.
         """
+        module = xp.get_array_module(cell)
         axis, side = self.faces[face]
         inward = 1.0 if side == 0 else -1.0
-        added = np.zeros_like(cell)
+        added = module.zeros_like(cell)
         k = BOLTZMANN
         wall_t = boundary.temperature
         for species, rate, temperature in self._emissions(face, boundary, patch):
+            rate = module.asarray(rate)
             mass = self.masses[species]
-            sigma = np.sqrt(k * temperature / mass)
+            sigma = math.sqrt(k * temperature / mass)
             added[_ROW[species]] += inward * rate * mass
-            added[2 + axis] += rate * mass * sigma * np.sqrt(0.5 * np.pi)
+            added[2 + axis] += rate * mass * sigma * math.sqrt(0.5 * math.pi)
             added[_ENERGY] += inward * rate * 2.0 * k * temperature
         temperature_cell = cell[_ENERGY] / (k * self._number(cell[0], cell[1]))
         if boundary.metal_sticking:
             mass = self.masses["metal"]
-            thermal = np.sqrt(8.0 * k * temperature_cell / (np.pi * mass))
+            thermal = module.sqrt(8.0 * k * temperature_cell / (math.pi * mass))
             lost = boundary.metal_sticking * cell[1] / mass * thermal / 4.0
             added[1] -= inward * lost * mass
             added[_ENERGY] -= inward * lost * 2.0 * k * temperature_cell
         if wall_t is not None and boundary.accommodation:
-            heat = np.zeros(cell.shape[1:])
+            heat = module.zeros(cell.shape[1:], dtype=cell.dtype)
             for species, row in _ROW.items():
                 mass = self.masses[species]
-                thermal = np.sqrt(8.0 * k * temperature_cell / (np.pi * mass))
+                thermal = module.sqrt(8.0 * k * temperature_cell / (math.pi * mass))
                 heat += cell[row] / mass * thermal / 4.0
             added[_ENERGY] -= (
                 inward
@@ -1116,14 +1204,17 @@ class GasDynamics:
             or self.relaxation
         ):
             return None
-        rate = np.zeros_like(prim)
+        module = xp.get_array_module(prim)
+        rate = module.zeros_like(prim)
         k = BOLTZMANN
         number = self._number(prim[0], prim[1])
         temperature = prim[_ENERGY] / (k * number)
         speed2 = prim[2] ** 2 + prim[3] ** 2 + prim[4] ** 2
         for n, source in enumerate(self.sources):
             mass = self.masses[source.species]
-            created = self._cell_input(patch, ("source", n), source.rate)
+            created = module.asarray(
+                self._cell_input(patch, ("source", n), source.rate)
+            )
             rate[_ROW[source.species]] += created * mass
             for a in range(3):
                 rate[2 + a] += created * mass * source.velocity[a]
@@ -1136,19 +1227,21 @@ class GasDynamics:
                 )
             )
         for species, row in _ROW.items():
+            if species not in self.sinks and species not in self.sink_frequencies:
+                continue
             mass = self.masses[species]
-            lost = np.zeros(prim.shape[1:])
+            lost = module.zeros(prim.shape[1:], dtype=prim.dtype)
             if species in self.sinks:
-                lost = lost + self._cell_input(
-                    patch, ("sink", species), self.sinks[species]
+                lost = lost + module.asarray(
+                    self._cell_input(patch, ("sink", species), self.sinks[species])
                 )
             if species in self.sink_frequencies:
-                frequency = self._cell_input(
-                    patch, ("frequency", species), self.sink_frequencies[species]
+                frequency = module.asarray(
+                    self._cell_input(
+                        patch, ("frequency", species), self.sink_frequencies[species]
+                    )
                 )
                 lost = lost + frequency * prim[row] / mass
-            if not np.any(lost):
-                continue
             rate[row] -= lost * mass
             for a in range(3):
                 rate[2 + a] -= lost * mass * prim[2 + a]
@@ -1156,22 +1249,28 @@ class GasDynamics:
         for n, exchange in enumerate(self.exchange):
             row = _ROW[exchange.species]
             mass = self.masses[exchange.species]
-            nu = self._cell_input(patch, ("exchange", n), exchange.frequency)
+            nu = module.asarray(
+                self._cell_input(patch, ("exchange", n), exchange.frequency)
+            )
             difference = [
-                self._cell_input(
-                    patch, ("ion_velocity", n, a), exchange.ion_velocity[a]
+                module.asarray(
+                    self._cell_input(
+                        patch, ("ion_velocity", n, a), exchange.ion_velocity[a]
+                    )
                 )
                 - prim[2 + a]
                 for a in range(3)
             ]
             density = prim[row]
-            work = np.zeros(prim.shape[1:])
+            work = module.zeros(prim.shape[1:], dtype=prim.dtype)
             for a in range(3):
                 momentum = density * nu * difference[a]
                 rate[2 + a] += momentum
                 work = work + prim[2 + a] * momentum
-            ion_temperature = self._cell_input(
-                patch, ("ion_temperature", n), exchange.ion_temperature
+            ion_temperature = module.asarray(
+                self._cell_input(
+                    patch, ("ion_temperature", n), exchange.ion_temperature
+                )
             )
             rate[_ENERGY] += (
                 work
@@ -1179,7 +1278,9 @@ class GasDynamics:
                 + 1.5 * density / mass * k * nu * (ion_temperature - temperature)
             )
         for n, cooling in enumerate(self.relaxation):
-            nu = self._cell_input(patch, ("relaxation", n), cooling.frequency)
+            nu = module.asarray(
+                self._cell_input(patch, ("relaxation", n), cooling.frequency)
+            )
             rate[_ENERGY] -= 1.5 * number * k * nu * (temperature - cooling.temperature)
         return rate
 
@@ -1191,16 +1292,18 @@ class GasDynamics:
         """
         h = HALO
         ndim = self.ndim
+        work = self._buffers(patch)
         cons = self._conserved(patch, halos=True)
+        module = xp.get_array_module(cons)
         inner = (slice(None), *(slice(h, -h),) * ndim)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            prim = self._primitive(cons)
+        with _errstate(module):
+            prim = self._primitive(cons, work["prim"])
         own = prim[inner]
-        if (
-            not np.all(np.isfinite(own))
-            or np.any(own[_ENERGY] <= 0.0)
-            or np.any(cons[(slice(0, 2), *inner[1:])] < -1.0e-12 * cons[:2].max())
-        ):
+        finite = module.all(module.isfinite(own))
+        positive = module.all(own[_ENERGY] > 0.0)
+        threshold = -1.0e-12 * module.max(cons[:2])
+        density_ok = module.all(cons[(slice(0, 2), *inner[1:])] >= threshold)
+        if not bool(finite & positive & density_ok):
             raise FloatingPointError("negative pressure or density: reduce the step")
         code = LIMITER_CODES.index(self.limiter)
         fluxes = []
@@ -1210,14 +1313,18 @@ class GasDynamics:
             index[axis] = slice(None)
             rows = _rows(axis)
             # the lines along the axis, the other axes merged: one kernel call
-            lines = np.moveaxis(prim[(rows, *index)], 1 + axis, 1)
+            lines = module.moveaxis(prim[(rows, *index)], 1 + axis, 1)
             across = lines.shape[2:]
-            q = np.ascontiguousarray(lines.reshape(6, lines.shape[1], -1))
-            normal_form = np.empty((6, q.shape[1] - 3, q.shape[2]))
+            q = work["qs"][axis]
+            q[...] = lines.reshape(len(QUANTITIES), lines.shape[1], -1)
+            normal_form = work["normals"][axis]
             gas_sweep(q, code, self.gamma, normal_form)
-            flux = np.empty_like(normal_form)
-            flux[rows] = normal_form
-            flux = np.moveaxis(flux.reshape(6, -1, *across), 1, 1 + axis)
+            flux = work["fluxes"][axis]
+            flux[rows] = module.moveaxis(
+                normal_form.reshape(len(QUANTITIES), normal_form.shape[1], *across),
+                1,
+                1 + axis,
+            )
             for side in (0, 1):
                 face = ("x", "y", "z")[axis] + ("_lower", "_upper")[side]
                 if face not in self.faces or self.boundaries[face].kind != "wall":
@@ -1231,18 +1338,22 @@ class GasDynamics:
 
     def _boundary_input(self, patch: Patch, fluxes: list[np.ndarray]) -> np.ndarray:
         """The rates at which the domain's faces of a patch's leaf cells bring each row in."""
-        total = np.zeros(len(QUANTITIES))
+        module = xp.get_array_module(fluxes[0])
+        total = module.zeros(len(QUANTITIES), dtype=fluxes[0].dtype)
         shape = self.hierarchy.level_shape(patch.level)
         spacing = self.hierarchy.spacing(patch.level)
-        leaf = self._leaf[id(patch)]
+        leaf = module.asarray(self._leaf[id(patch)])
         for axis, side in self.faces.values():
             if patch.box[axis][side] != (0, shape[axis])[side]:
                 continue
-            area = float(np.prod([spacing[a] for a in range(self.ndim) if a != axis]))
+            area = float(math.prod(spacing[a] for a in range(self.ndim) if a != axis))
             at = 0 if side == 0 else -1
-            mask = np.take(leaf, at, axis=axis)
-            through = np.take(fluxes[axis], at, axis=1 + axis)[:, mask]
-            total += (1.0 if side == 0 else -1.0) * through.sum(axis=1) * area
+            mask = module.take(leaf, at, axis=axis)
+            through = module.take(fluxes[axis], at, axis=1 + axis)[:, mask]
+            total = (
+                total
+                + (1.0 if side == 0 else -1.0) * module.sum(through, axis=1) * area
+            )
         return total
 
     def _stage(self, dt: float, scale: float) -> np.ndarray:
@@ -1254,51 +1365,59 @@ class GasDynamics:
         hierarchy = self.hierarchy
         self._fill_halos()
         results = {}
-        income = np.zeros(len(QUANTITIES))
+        income = None
         for patch in hierarchy.local_patches:
             fluxes, prim = self._patch_fluxes(patch)
             volume = self._volume_terms(patch, prim)
             results[id(patch)] = (fluxes, volume)
             if self._owns(patch):
-                income += self._boundary_input(patch, fluxes)
+                part = self._boundary_input(patch, fluxes)
                 if volume is not None:
-                    cell = float(np.prod(hierarchy.spacing(patch.level)))
-                    income += volume[:, self._leaf[id(patch)]].sum(axis=1) * cell
+                    module = xp.get_array_module(volume)
+                    cell = float(math.prod(hierarchy.spacing(patch.level)))
+                    leaf = module.asarray(self._leaf[id(patch)])
+                    part = part + module.sum(volume[:, leaf], axis=1) * cell
+                income = part if income is None else income + part
         refined = self.register.num_faces > 0
+        host_fluxes = {}
         if refined:  # record the coarse–fine fluxes for the reflux
-            for k, name in enumerate(self.names.values()):
-                self.register.update(
-                    name,
-                    lambda patch, k=k: tuple(f[k] for f in results[id(patch)][0]),
-                    dt,
-                    scale=scale,
-                )
+            for patch in hierarchy.local_patches:
+                fluxes = results[id(patch)][0]
+                host_fluxes[id(patch)] = [xp.to_numpy(f) for f in fluxes]
+            with xp.use_backend("numpy"):
+                for k, name in enumerate(self.names.values()):
+                    self.register.update(
+                        name,
+                        lambda patch, k=k: tuple(f[k] for f in host_fluxes[id(patch)]),
+                        dt,
+                        scale=scale,
+                    )
         for patch in hierarchy.local_patches:
             fluxes, volume = results[id(patch)]
+            if refined and volume is None:
+                continue
+            module = xp.get_array_module(fluxes[0])
+            change = self._buffers(patch)["change"]
             if volume is None:
-                change = np.zeros((len(QUANTITIES), *patch.shape))
+                change[...] = 0.0
             else:
-                change = dt * volume
+                change[...] = dt * volume
             if (
                 not refined
             ):  # no coarse–fine faces: the divergence here, all rows at once
                 spacing = hierarchy.spacing(patch.level)
                 for axis, flux in enumerate(fluxes):
-                    change -= dt / spacing[axis] * np.diff(flux, axis=1 + axis)
-            elif volume is None:
-                continue
+                    change -= dt / spacing[axis] * module.diff(flux, axis=1 + axis)
+            host = xp.to_numpy(change)
             for k, name in enumerate(self.names.values()):
-                patch.field(name).local[...] += change[k]
-        return income
+                patch.field(name).local[...] += host[k]
+        return np.zeros(len(QUANTITIES)) if income is None else xp.to_numpy(income)
 
-    def _source_step(self, patch: Patch, cons: np.ndarray) -> float:
-        """The step in which no source adds or removes more than ``source_cfl`` of a cell.
-
-        Strong sources (the sputter wind is of the order of a hundred times the thermal
-        flux of the gas) otherwise fill an empty cell in one step.
-        """
+    def _source_limit(self, patch: Patch, cons: np.ndarray) -> np.ndarray:
+        """The source-limited step on the backend (a scalar, read once by the caller)."""
+        module = xp.get_array_module(cons)
         density = cons[0] + cons[1]
-        limit = np.inf
+        limit = module.full((), module.inf)
         fraction = self.source_cfl
         shape = self.hierarchy.level_shape(patch.level)
         spacing = self.hierarchy.spacing(patch.level)
@@ -1310,63 +1429,98 @@ class GasDynamics:
             ):
                 continue
             others = tuple(patch.shape[a] for a in range(self.ndim) if a != axis)
-            mass_in = np.zeros(others)
-            energy_in = np.zeros(others)
+            mass_in = module.zeros(others, dtype=cons.dtype)
+            energy_in = module.zeros(others, dtype=cons.dtype)
             for species, rate, temperature in self._emissions(face, boundary, patch):
+                rate = module.asarray(rate)
                 mass_in = mass_in + rate * self.masses[species]
                 energy_in = energy_in + rate * 2.0 * BOLTZMANN * temperature
             active = mass_in > 0.0
-            if active.any():
-                at = 0 if side == 0 else -1
-                near = np.take(density, at, axis=axis)
-                energy = np.take(cons[_ENERGY], at, axis=axis)
-                limit = min(
-                    limit,
-                    fraction
-                    * float(np.min(near[active] * spacing[axis] / mass_in[active])),
-                    fraction
-                    * float(np.min(energy[active] * spacing[axis] / energy_in[active])),
-                )
+            at = 0 if side == 0 else -1
+            near = module.take(density, at, axis=axis)
+            energy = module.take(cons[_ENERGY], at, axis=axis)
+            safe_mass = module.where(active, mass_in, 1.0)
+            safe_energy = module.where(active, energy_in, 1.0)
+            limit = module.minimum(
+                limit,
+                fraction
+                * module.min(
+                    module.where(active, near * spacing[axis] / safe_mass, module.inf)
+                ),
+            )
+            limit = module.minimum(
+                limit,
+                fraction
+                * module.min(
+                    module.where(
+                        active, energy * spacing[axis] / safe_energy, module.inf
+                    )
+                ),
+            )
         for n, source in enumerate(self.sources):
             mass = self.masses[source.species]
-            created = np.broadcast_to(
-                self._cell_input(patch, ("source", n), source.rate) * mass,
+            created = module.broadcast_to(
+                module.asarray(self._cell_input(patch, ("source", n), source.rate))
+                * mass,
                 density.shape,
             )
             active = created > 0.0
-            if np.any(active):
-                limit = min(
-                    limit, fraction * float(np.min(density[active] / created[active]))
-                )
+            limit = module.minimum(
+                limit,
+                fraction
+                * module.min(
+                    module.where(
+                        active, density / module.where(active, created, 1.0), module.inf
+                    )
+                ),
+            )
         for species, removed in self.sinks.items():
-            lost = np.broadcast_to(
-                self._cell_input(patch, ("sink", species), removed)
+            lost = module.broadcast_to(
+                module.asarray(self._cell_input(patch, ("sink", species), removed))
                 * self.masses[species],
                 density.shape,
             )
             active = lost > 0.0
-            if np.any(active):
-                row = _ROW[species]
-                limit = min(
-                    limit, fraction * float(np.min(cons[row][active] / lost[active]))
-                )
+            row = _ROW[species]
+            limit = module.minimum(
+                limit,
+                fraction
+                * module.min(
+                    module.where(
+                        active, cons[row] / module.where(active, lost, 1.0), module.inf
+                    )
+                ),
+            )
         frequencies = [
-            self._cell_input(patch, ("frequency", s), f)
+            module.asarray(self._cell_input(patch, ("frequency", s), f))
             for s, f in self.sink_frequencies.items()
         ]
         frequencies += [
-            self._cell_input(patch, ("exchange", n), e.frequency)
+            module.asarray(self._cell_input(patch, ("exchange", n), e.frequency))
             for n, e in enumerate(self.exchange)
         ]
         frequencies += [
-            self._cell_input(patch, ("relaxation", n), c.frequency)
+            module.asarray(self._cell_input(patch, ("relaxation", n), c.frequency))
             for n, c in enumerate(self.relaxation)
         ]
         for frequency in frequencies:
-            top = float(np.max(frequency))
-            if top > 0.0:
-                limit = min(limit, fraction / top)
+            top = module.max(frequency)
+            positive = top > 0.0
+            limit = module.minimum(
+                limit,
+                module.where(
+                    positive, fraction / module.where(positive, top, 1.0), module.inf
+                ),
+            )
         return limit
+
+    def _source_step(self, patch: Patch, cons: np.ndarray) -> float:
+        """The step in which no source adds or removes more than ``source_cfl`` of a cell.
+
+        Strong sources (the sputter wind is of the order of a hundred times the thermal
+        flux of the gas) otherwise fill an empty cell in one step.
+        """
+        return float(self._source_limit(patch, cons))
 
     def stable_step(self) -> float:
         """The acoustic CFL time step of the current state, within the source limit."""
@@ -1374,17 +1528,23 @@ class GasDynamics:
         from maybempi import MPI
 
         self._inputs.clear()
-        smallest = np.inf
+        smallest = float("inf")
         for patch in self.hierarchy.local_patches:
-            cons = self._conserved(patch)
-            prim = self._primitive(cons)
+            work = self._buffers(patch)
+            cons = work["state"]
+            module = xp.get_array_module(cons)
+            for k, name in enumerate(self.names.values()):
+                cons[k] = module.asarray(patch.field(name).local)
+            prim = self._primitive(cons, work["prim_state"])
             spacing = self.hierarchy.spacing(patch.level)
-            c = np.sqrt(self.gamma * prim[_ENERGY] / (prim[0] + prim[1]))
-            rate = sum((np.abs(prim[2 + a]) + c) / spacing[a] for a in range(self.ndim))
+            c = module.sqrt(self.gamma * prim[_ENERGY] / (prim[0] + prim[1]))
+            rate = sum(
+                (module.abs(prim[2 + a]) + c) / spacing[a] for a in range(self.ndim)
+            )
+            limit = self._source_limit(patch, cons)
             smallest = min(
                 smallest,
-                self.cfl / float(np.max(rate)),
-                self._source_step(patch, cons),
+                float(module.minimum(self.cfl / module.max(rate), limit)),
             )
         return float(self.hierarchy.comm.allreduce(smallest, op=MPI.MIN))
 
@@ -1469,7 +1629,8 @@ class GasDynamics:
     def _diffuse(self, dt: float) -> np.ndarray:
         """Diffusion of the metal and heat conduction over ``dt``; returns the input.
 
-        What the inflow faces bring of each conserved quantity in ``dt``.
+        What the inflow faces bring of each conserved quantity in ``dt``. Host boundary:
+        the implicit operators (`patchwork.CellOperator`, PETSc) work on the host.
         """
         brought = np.zeros(len(QUANTITIES))
         kappa = self.thermal_conductivity
@@ -1577,7 +1738,7 @@ class GasDynamics:
         self._inputs.clear()
         hierarchy = self.hierarchy
         start = {
-            (id(patch), name): np.array(patch.field(name).local)
+            (id(patch), name): patch.field(name).local.copy()
             for patch in hierarchy.local_patches
             for name in self.names.values()
         }
@@ -1594,10 +1755,12 @@ class GasDynamics:
         combine(0.75)
         income += self._stage(dt, 2.0 * dt / 3.0) * (2.0 / 3.0)
         combine(1.0 / 3.0)
-        for name in self.names.values():
-            self.register.reflux(name)
+        with xp.use_backend("numpy"):
+            for name in self.names.values():
+                self.register.reflux(name)
         self._accumulate(dt * self._sum(income))
-        self._accumulate(self._diffuse(dt))
+        with xp.use_backend("numpy"):
+            self._accumulate(self._diffuse(dt))
         self.time += dt
         self.steps += 1
         return dt
@@ -1686,8 +1849,10 @@ class GasDynamics:
         self._check_ready()
         from patchwork import FluxRegister
 
-        self.hierarchy = self.hierarchy.regrid(tags, **options)
-        self.register = FluxRegister(self.hierarchy)
-        self._inputs.clear()
-        self._operators = {}
-        self._mesh()
+        with xp.use_backend("numpy"):
+            self.hierarchy = self.hierarchy.regrid(tags, **options)
+            self.register = FluxRegister(self.hierarchy)
+            self._inputs.clear()
+            self._operators = {}
+            self._work = {}
+            self._mesh()
