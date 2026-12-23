@@ -14,7 +14,7 @@ from cunumpy.kernel_testing import requires_cupy
 
 pytestmark = requires_cupy
 
-import cupy as cp  # noqa: E402
+cp = pytest.importorskip("cupy")
 from patchwork import AMRHierarchy  # noqa: E402
 
 from gasdynamics import (  # noqa: E402

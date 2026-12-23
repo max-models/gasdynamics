@@ -12,7 +12,7 @@ from cunumpy.kernel_testing import requires_cupy
 
 pytestmark = requires_cupy
 
-import cupy as cp  # noqa: E402
+cp = pytest.importorskip("cupy")
 
 from gasdynamics.kernels.gas_sweep import kernel as gas_sweep  # noqa: E402
 
