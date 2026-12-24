@@ -1,4 +1,4 @@
-"""The sputter wind in 1D.
+"""Sputter wind in 1D.
 
 A target at x = 0 emits cold metal atoms into 2 cm of argon at 1 Pa, refilled from a
 reservoir at the far end. The wind pushes the argon away from the target: the argon density
