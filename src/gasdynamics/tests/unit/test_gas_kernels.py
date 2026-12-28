@@ -22,6 +22,7 @@ def _lines(seed=2):
     return q
 
 
+@pytest.mark.slow
 def test_the_compiled_kernel_is_used():
     assert gas_sweep.selected() == "pyccel"
 

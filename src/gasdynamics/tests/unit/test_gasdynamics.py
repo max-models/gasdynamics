@@ -143,6 +143,7 @@ def test_the_species_split_is_passive() -> None:
     assert fraction == pytest.approx(0.1, abs=1e-12)
 
 
+@pytest.mark.slow
 def test_a_species_contact_moves_with_the_gas_and_leaves_u_and_p_alone() -> None:
     """A jump in the composition at uniform velocity and pressure is a contact: it is
     carried at the gas velocity, and the velocity and the pressure stay uniform."""
@@ -162,6 +163,7 @@ def test_a_species_contact_moves_with_the_gas_and_leaves_u_and_p_alone() -> None
     assert centroid == pytest.approx(0.35 + 0.25, abs=2e-3)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "limiter, order", [("none", 1.9), ("vanleer", 1.4), ("mc", 1.5)]
 )
@@ -190,6 +192,7 @@ def test_smooth_waves_converge_at_second_order(limiter: str, order: float) -> No
 # -- uniform states and conservation ------------------------------------------------------
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("cells_y", [None, 6])
 def test_a_uniform_state_stays_uniform(cells_y: int | None) -> None:
     """Walls and a reservoir at the state's own temperature and pressure change nothing."""
@@ -396,6 +399,7 @@ def test_an_emitting_wall_brings_the_mass_and_energy_of_its_flux() -> None:
     assert early.totals()["momentum_x"] > 0.0
 
 
+@pytest.mark.slow
 def test_a_hot_wall_heats_the_gas_at_the_free_molecular_rate_and_relaxes_to_its_temperature() -> (
     None
 ):
@@ -485,6 +489,7 @@ def test_a_small_metal_perturbation_diffuses_at_the_diffusion_coefficient() -> N
     assert state.metal_density.sum() == pytest.approx(metal.sum(), rel=1e-12)
 
 
+@pytest.mark.slow
 def test_the_steady_sputter_wind_into_argon_is_the_stefan_diffusion_profile() -> None:
     d, length = 0.2, 0.01
     n = P0 / (BOLTZMANN * T0)
@@ -584,6 +589,7 @@ def test_a_two_dimensional_wave_is_advected_along_a_diagonal_at_second_order() -
     assert np.log2(errors[0] / errors[1]) > 1.8
 
 
+@pytest.mark.slow
 def test_a_wind_from_a_patch_of_the_target_drives_a_lateral_flow() -> None:
     """A wall that emits hot atoms over a quarter of the azimuth builds a pressure there that
     pushes the gas sideways at hundreds of m/s, carrying the metal round the ring; the
